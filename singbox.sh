@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="45"
+export SCRIPT_VERSION="46"
 # 默认 SNI 候选池：新建节点回车默认时随机取一个，避免所有节点共用同一 SNI。
 DEFAULT_SNI_POOL=("www.analog.com" "dl-cdn.alpinelinux.org" "deb.debian.org" "crates.io" "pypi.org" "rubygems.org" "addons.mozilla.org" "formulae.brew.sh" "static.rust-lang.org" "cpan.org")
 _pick_random_default_sni() { local _r; _r=$(od -An -tu2 -N2 /dev/urandom 2>/dev/null | tr -d ' '); [[ "$_r" =~ ^[0-9]+$ ]] || _r=$RANDOM; printf '%s\n' "${DEFAULT_SNI_POOL[$((_r % ${#DEFAULT_SNI_POOL[@]}))]}"; }
@@ -1355,9 +1355,21 @@ export WARP_PUBLIC_KEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 export WARP_ENDPOINT_HOST="engage.cloudflareclient.com"
 export WARP_ENDPOINT_IP_FALLBACK="162.159.192.1"
 export WARP_ENDPOINT_IP_FALLBACK_V6="2606:4700:d0::a29f:c001"
-export WARP_RULE_SET_TAG="geosite-google-gemini"
-export WARP_RULE_SET_URL="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google-gemini.srs"
-export WARP_RULE_SET_FILE="${SINGBOX_DIR}/geosite-google-gemini.srs"
+export WARP_GOOGLE_SRS_TAG="geosite-google-gemini"
+export WARP_GOOGLE_SRS_URL="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google-gemini.srs"
+export WARP_GOOGLE_SRS_FILE="${SINGBOX_DIR}/geosite-google-gemini.srs"
+export WARP_GOOGLE_INLINE_TAG="warp-google-inline"
+
+export WARP_META_SRS_TAG="geosite-meta"
+export WARP_META_SRS_URL="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-meta.srs"
+export WARP_META_SRS_FILE="${SINGBOX_DIR}/geosite-meta.srs"
+export WARP_META_INLINE_TAG="warp-meta-inline"
+
+export WARP_YOUTUBE_SRS_TAG="geosite-youtube"
+export WARP_YOUTUBE_SRS_URL="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-youtube.srs"
+export WARP_YOUTUBE_SRS_FILE="${SINGBOX_DIR}/geosite-youtube.srs"
+export WARP_YOUTUBE_INLINE_TAG="warp-youtube-inline"
+
 export WARP_CUSTOM_TAG="warp-custom"
 export LOG_FILE="/var/log/sing-box.log"
 export RUNTIME_DIR="/run/singboxlite"
@@ -6578,10 +6590,55 @@ _do_update_singbox() {
 _warp_state_init() {
     mkdir -p "$SINGBOX_DIR" || return 1
     if [ ! -s "$WARP_STATE_FILE" ]; then
-        printf '%s\n' '{"enabled":false,"custom_domains":[]}' > "$WARP_STATE_FILE" || return 1
+        printf '%s\n' '{"enabled":false,"rule_google":true,"rule_meta":false,"rule_youtube":false,"custom_domains":[]}' > "$WARP_STATE_FILE" || return 1
+    else
+        jq empty "$WARP_STATE_FILE" >/dev/null 2>&1 || return 1
+        if ! jq -e 'has("rule_google") and has("rule_meta") and has("rule_youtube")' "$WARP_STATE_FILE" >/dev/null 2>&1; then
+            _atomic_modify_json "$WARP_STATE_FILE" '
+                .rule_google = (if has("rule_google") then .rule_google else true end)
+                | .rule_meta = (if has("rule_meta") then .rule_meta else false end)
+                | .rule_youtube = (if has("rule_youtube") then .rule_youtube else false end)
+                | .custom_domains = (.custom_domains // [])
+            ' || return 1
+        fi
     fi
     chmod 600 "$WARP_STATE_FILE" 2>/dev/null || true
     jq empty "$WARP_STATE_FILE" >/dev/null 2>&1
+}
+
+_warp_managed_tags_json() {
+    jq -cn \
+        --arg g1 "$WARP_GOOGLE_SRS_TAG" --arg g2 "$WARP_GOOGLE_INLINE_TAG" \
+        --arg m1 "$WARP_META_SRS_TAG" --arg m2 "$WARP_META_INLINE_TAG" \
+        --arg y1 "$WARP_YOUTUBE_SRS_TAG" --arg y2 "$WARP_YOUTUBE_INLINE_TAG" \
+        --arg c1 "$WARP_CUSTOM_TAG" \
+        '[$g1, $g2, $m1, $m2, $y1, $y2, $c1]'
+}
+
+_warp_fetch_srs() {
+    local url="$1" file="$2" label="$3" offline="${4:-}" srs_tmp
+    [ "$offline" = "--offline" ] && return 0
+    srs_tmp=$(mktemp "${file}.tmp.XXXXXX") || return 1
+    if curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 "$url" -o "$srs_tmp" 2>/dev/null && [ -s "$srs_tmp" ]; then
+        chmod 600 "$srs_tmp" 2>/dev/null || true
+        mv -f -- "$srs_tmp" "$file" || { rm -f -- "$srs_tmp"; return 1; }
+    else
+        rm -f -- "$srs_tmp"
+        if [ -s "$file" ]; then
+            _warn "${label} 规则集更新失败，继续沿用本地缓存。"
+        else
+            _warn "${label} 规则集下载失败，将使用内联兜底域名。"
+        fi
+    fi
+    return 0
+}
+
+_warp_inline_ruleset_json() {
+    local tag="$1"
+    shift
+    printf '%s\n' "$@" | jq -R . | jq -cs --arg tag "$tag" '
+        {type:"inline", tag:$tag, rules:[{domain:., domain_suffix:map("." + .)}]}
+    '
 }
 
 _warp_enabled() {
@@ -6663,10 +6720,36 @@ _warp_register() {
     _secure_state_permissions
 }
 
-# 自定义域名 + 默认 google.com，拼成一个 inline 规则集。
+# 任一已开启预设规则的 .srs 缺失时返回 0（需要联网重拉），否则返回 1。
+_warp_srs_missing() {
+    local missing=1
+    if jq -e 'if has("rule_google") then .rule_google else true end' "$WARP_STATE_FILE" >/dev/null 2>&1; then
+        [ -s "$WARP_GOOGLE_SRS_FILE" ] || missing=0
+    fi
+    if jq -e '.rule_meta == true' "$WARP_STATE_FILE" >/dev/null 2>&1; then
+        [ -s "$WARP_META_SRS_FILE" ] || missing=0
+    fi
+    if jq -e '.rule_youtube == true' "$WARP_STATE_FILE" >/dev/null 2>&1; then
+        [ -s "$WARP_YOUTUBE_SRS_FILE" ] || missing=0
+    fi
+    [ "$missing" = "0" ]
+}
+
+# 按需联网应用 WARP 配置并重启：缺已开启规则的 .srs 时在线拉取，否则离线重建。
+_warp_apply_restart() {
+    if _warp_srs_missing; then
+        _warp_apply_config && _manage_service "restart"
+    else
+        _warp_apply_config --offline && _manage_service "restart"
+    fi
+}
+
 _warp_custom_ruleset_json() {
     jq -c --arg tag "$WARP_CUSTOM_TAG" '
-        {type:"inline", tag:$tag, rules:[{domain:(["google.com"] + (.custom_domains // [])), domain_suffix:([".google.com"] + (.custom_domains // [] | map("." + .)))}]}
+        (.custom_domains // []) as $d
+        | if ($d | length) > 0 then
+            {type:"inline", tag:$tag, rules:[{domain:$d, domain_suffix:($d | map("." + .))}]}
+          else null end
     ' "$WARP_STATE_FILE"
 }
 
@@ -6710,7 +6793,13 @@ _warp_apply_config() {
     _warp_state_init || return 1
     if ! _warp_enabled; then _warp_remove_config; return 0; fi
     _warp_has_credentials || { _error "WARP 凭据不完整，请先重新启用。"; return 1; }
-    local endpoint_json remote_json custom_json rule_sets_json warp_ip srs_tmp offline="${1:-}"
+
+    local endpoint_json warp_ip offline="${1:-}"
+    local rule_google rule_meta rule_youtube
+    rule_google=$(jq -r 'if has("rule_google") then .rule_google else true end' "$WARP_STATE_FILE")
+    rule_meta=$(jq -r '.rule_meta // false' "$WARP_STATE_FILE")
+    rule_youtube=$(jq -r '.rule_youtube // false' "$WARP_STATE_FILE")
+
     warp_ip=$(_warp_resolve_peer_ip)
     _info "WARP 节点地址：${warp_ip}:2408（${WARP_ENDPOINT_HOST} 解析结果）"
     endpoint_json=$(jq -c --arg pk "$WARP_PUBLIC_KEY" --arg host "$warp_ip" '
@@ -6718,54 +6807,92 @@ _warp_apply_config() {
          peers:[{address:$host, port:2408, public_key:$pk, allowed_ips:["0.0.0.0/0","::/0"], reserved:.reserved}],
          mtu:1280}
     ' "$WARP_STATE_FILE") || return 1
-    # 远程规则集不用 remote + download_detour：1.15 里已废弃，run 时直接 FATAL（check 不触发）。
-    # 改由脚本 curl 拉 .srs 到本地、配置写 local 规则集；拉不到只留内联规则，启动不依赖网络。
-    if [ "$offline" != "--offline" ]; then
-        srs_tmp=$(mktemp "${WARP_RULE_SET_FILE}.tmp.XXXXXX") || return 1
-        if curl -fsSL --retry 3 --connect-timeout 10 --max-time 30 "$WARP_RULE_SET_URL" -o "$srs_tmp" 2>/dev/null && [ -s "$srs_tmp" ]; then
-            chmod 600 "$srs_tmp" 2>/dev/null || true
-            mv -f -- "$srs_tmp" "$WARP_RULE_SET_FILE" || { rm -f -- "$srs_tmp"; return 1; }
-        else
-            rm -f -- "$srs_tmp"
-            [ -s "$WARP_RULE_SET_FILE" ] && _warn "Gemini 规则集更新失败，继续沿用本地缓存。"
+
+    local rule_sets_json='[]' v4_tags_json='[]' v6_tags_json='[]' item_json
+
+    # 1. YouTube 规则（v4 优先，排在最前避免被 Google 规则抢先匹配）
+    if [ "$rule_youtube" = "true" ]; then
+        _warp_fetch_srs "$WARP_YOUTUBE_SRS_URL" "$WARP_YOUTUBE_SRS_FILE" "YouTube" "$offline" || return 1
+        if [ -s "$WARP_YOUTUBE_SRS_FILE" ]; then
+            item_json=$(jq -cn --arg tag "$WARP_YOUTUBE_SRS_TAG" --arg path "$WARP_YOUTUBE_SRS_FILE" '{type:"local",tag:$tag,format:"binary",path:$path}') || return 1
+            rule_sets_json=$(jq -cn --argjson a "$rule_sets_json" --argjson b "$item_json" '$a + [$b]')
+            v4_tags_json=$(jq -cn --argjson a "$v4_tags_json" --arg t "$WARP_YOUTUBE_SRS_TAG" '$a + [$t]')
         fi
+        item_json=$(_warp_inline_ruleset_json "$WARP_YOUTUBE_INLINE_TAG" "youtube.com" "youtu.be" "ytimg.com" "googlevideo.com" "ggpht.com" "youtubei.googleapis.com") || return 1
+        rule_sets_json=$(jq -cn --argjson a "$rule_sets_json" --argjson b "$item_json" '$a + [$b]')
+        v4_tags_json=$(jq -cn --argjson a "$v4_tags_json" --arg t "$WARP_YOUTUBE_INLINE_TAG" '$a + [$t]')
     fi
-    if [ -s "$WARP_RULE_SET_FILE" ]; then
-        remote_json=$(jq -cn --arg tag "$WARP_RULE_SET_TAG" --arg path "$WARP_RULE_SET_FILE" '
-            {type:"local", tag:$tag, format:"binary", path:$path}
-        ') || return 1
-        rule_sets_json='["geosite-google-gemini","warp-custom"]'
-    else
-        _warn "Gemini 规则集下载失败，本次只用内联规则（google.com 仍走 WARP）。"
-        remote_json="null"
-        rule_sets_json='["warp-custom"]'
+
+    # 2. Google 系规则（v6 优先，默认开启）
+    if [ "$rule_google" = "true" ]; then
+        _warp_fetch_srs "$WARP_GOOGLE_SRS_URL" "$WARP_GOOGLE_SRS_FILE" "Google/Gemini" "$offline" || return 1
+        if [ -s "$WARP_GOOGLE_SRS_FILE" ]; then
+            item_json=$(jq -cn --arg tag "$WARP_GOOGLE_SRS_TAG" --arg path "$WARP_GOOGLE_SRS_FILE" '{type:"local",tag:$tag,format:"binary",path:$path}') || return 1
+            rule_sets_json=$(jq -cn --argjson a "$rule_sets_json" --argjson b "$item_json" '$a + [$b]')
+            v6_tags_json=$(jq -cn --argjson a "$v6_tags_json" --arg t "$WARP_GOOGLE_SRS_TAG" '$a + [$t]')
+        fi
+        item_json=$(_warp_inline_ruleset_json "$WARP_GOOGLE_INLINE_TAG" "google.com") || return 1
+        rule_sets_json=$(jq -cn --argjson a "$rule_sets_json" --argjson b "$item_json" '$a + [$b]')
+        v6_tags_json=$(jq -cn --argjson a "$v6_tags_json" --arg t "$WARP_GOOGLE_INLINE_TAG" '$a + [$t]')
     fi
-    custom_json=$(_warp_custom_ruleset_json) || return 1
-    # warp 域名先走 resolve 规则（prefer_ipv6 解析，v6 优先、v6 没有回落 v4，不锁死），
-    # 再走 warp 出站。端点 DialContext 只接受 IP，目标域名由路由层解析，
-    # 所以端点的 domain_resolver 对目标域名无效，必须用路由 resolve 规则。
-    # resolve 规则的 server 须用当前 DNS 的 final tag；自定义过 tag 的用户那里没有 dns-local。
-    local dns_tag
+
+    # 3. Meta 系 / Muse AI 规则（v6 优先）
+    if [ "$rule_meta" = "true" ]; then
+        _warp_fetch_srs "$WARP_META_SRS_URL" "$WARP_META_SRS_FILE" "Meta/Muse AI" "$offline" || return 1
+        if [ -s "$WARP_META_SRS_FILE" ]; then
+            item_json=$(jq -cn --arg tag "$WARP_META_SRS_TAG" --arg path "$WARP_META_SRS_FILE" '{type:"local",tag:$tag,format:"binary",path:$path}') || return 1
+            rule_sets_json=$(jq -cn --argjson a "$rule_sets_json" --argjson b "$item_json" '$a + [$b]')
+            v6_tags_json=$(jq -cn --argjson a "$v6_tags_json" --arg t "$WARP_META_SRS_TAG" '$a + [$t]')
+        fi
+        item_json=$(_warp_inline_ruleset_json "$WARP_META_INLINE_TAG" "meta.ai" "meta.com" "muse.ai" "facebook.com" "instagram.com" "threads.net" "fbcdn.net" "cdninstagram.com") || return 1
+        rule_sets_json=$(jq -cn --argjson a "$rule_sets_json" --argjson b "$item_json" '$a + [$b]')
+        v6_tags_json=$(jq -cn --argjson a "$v6_tags_json" --arg t "$WARP_META_INLINE_TAG" '$a + [$t]')
+    fi
+
+    # 4. 自定义域名（v6 优先）
+    item_json=$(_warp_custom_ruleset_json) || return 1
+    if [ "$item_json" != "null" ]; then
+        rule_sets_json=$(jq -cn --argjson a "$rule_sets_json" --argjson b "$item_json" '$a + [$b]')
+        v6_tags_json=$(jq -cn --argjson a "$v6_tags_json" --arg t "$WARP_CUSTOM_TAG" '$a + [$t]')
+    fi
+
+    local dns_tag managed_tags
     dns_tag=$(jq -r '.dns.final // .dns.servers[0].tag // "dns-local"' "$CONFIG_FILE" 2>/dev/null)
     [ -n "$dns_tag" ] && [ "$dns_tag" != "null" ] || dns_tag="dns-local"
+    managed_tags=$(_warp_managed_tags_json)
+
     _atomic_modify_json "$CONFIG_FILE" '
+        def is_warp_rule($tags):
+            (.outbound == "warp") or
+            ((.action == "resolve") and (((.rule_set // []) | if type == "string" then [.] else . end) | any(. as $t | ($tags | index($t)) != null)));
         .endpoints = ((.endpoints // []) | map(select(.tag != "warp")) + [$ep])
         | .route = (.route // {"rules":[]})
-        | .route.rule_set = ((.route.rule_set // []) | map(select(.tag != "geosite-google-gemini" and .tag != "warp-custom")) + (if $rs == null then [] else [$rs] end) + [$cs])
-        | .route.rules = ([{rule_set:$rsl, action:"resolve", server:$dns_tag, strategy:"prefer_ipv6"}, {rule_set:$rsl, outbound:"warp"}] + ((.route.rules // []) | map(select(.outbound != "warp" and (([.rule_set[]?] | index("warp-custom") | not))))))
+        | .route.rule_set = ((.route.rule_set // []) | map(select((.tag as $t | ($managed | index($t)) == null))) + $new_rs)
+        | .route.rules = (
+            (if ($v4 | length) > 0 then [{rule_set:$v4, action:"resolve", server:$dns_tag, strategy:"prefer_ipv4"}, {rule_set:$v4, outbound:"warp"}] else [] end)
+            + (if ($v6 | length) > 0 then [{rule_set:$v6, action:"resolve", server:$dns_tag, strategy:"prefer_ipv6"}, {rule_set:$v6, outbound:"warp"}] else [] end)
+            + ((.route.rules // []) | map(select(is_warp_rule($managed) | not)))
+          )
         | .experimental = ((.experimental // {}) + {cache_file:{enabled:true, path:$cache}})
-    ' --argjson ep "$endpoint_json" --argjson rs "$remote_json" --argjson cs "$custom_json" --argjson rsl "$rule_sets_json" --arg cache "${SINGBOX_DIR}/cache.db" --arg dns_tag "$dns_tag" || return 1
+    ' --argjson ep "$endpoint_json" --argjson new_rs "$rule_sets_json" \
+      --argjson v4 "$v4_tags_json" --argjson v6 "$v6_tags_json" \
+      --argjson managed "$managed_tags" --arg cache "${SINGBOX_DIR}/cache.db" --arg dns_tag "$dns_tag" || return 1
     _check_combined_config_files || return 1
 }
 
 _warp_remove_config() {
     [ -s "$CONFIG_FILE" ] || return 0
-    rm -f "$WARP_RULE_SET_FILE"
+    local managed_tags
+    managed_tags=$(_warp_managed_tags_json)
     _atomic_modify_json "$CONFIG_FILE" '
+        def is_warp_rule($tags):
+            (.outbound == "warp") or
+            ((.action == "resolve") and (((.rule_set // []) | if type == "string" then [.] else . end) | any(. as $t | ($tags | index($t)) != null)));
         .endpoints = ((.endpoints // []) | map(select(.tag != "warp")))
-        | .route.rule_set = ((.route.rule_set // []) | map(select(.tag != "geosite-google-gemini" and .tag != "warp-custom")))
-        | .route.rules = ((.route.rules // []) | map(select(.outbound != "warp" and (([.rule_set[]?] | index("warp-custom") | not)))))
-    ' || return 1
+        | .route.rule_set = ((.route.rule_set // []) | map(select((.tag as $t | ($managed | index($t)) == null))))
+        | .route.rules = ((.route.rules // []) | map(select(is_warp_rule($managed) | not)))
+    ' --argjson managed "$managed_tags" || return 1
+    rm -f "$WARP_GOOGLE_SRS_FILE" "$WARP_META_SRS_FILE" "$WARP_YOUTUBE_SRS_FILE"
     _check_combined_config_files || return 1
 }
 
@@ -6793,8 +6920,8 @@ _warp_enable_locked() {
         _manage_service "restart" >/dev/null 2>&1 || true
         return 1
     fi
-    _success "WARP 已启用：Google (Gemini 规则集 + google.com) 与自定义域名走 WARP，其余直连。"
-    _info "验证：用客户端访问 google.com 应不再跳到 google.com.hk；https://1.1.1.1/cdn-cgi/trace 应显示 warp=on。"
+    _success "WARP 已启用：预设规则与自定义域名按开关走 WARP，其余直连。"
+    _info "验证：用客户端访问 google.com 应不再跳到 google.com.hk；把 1.1.1.1 加进自定义域名后，https://1.1.1.1/cdn-cgi/trace 才显示 warp=on。"
 }
 
 _warp_disable() { _with_state_lock _warp_disable_locked "$@"; }
@@ -6807,17 +6934,44 @@ _warp_disable_locked() {
     _success "WARP 已停用。"
 }
 
-# 换 IP：丢弃旧账号重新注册，自定义域名保留；未启用时只换账号不启用。
+_warp_toggle_rule() { _with_state_lock _warp_toggle_rule_locked "$@"; }
+
+_warp_toggle_rule_locked() {
+    local key="$1" label="$2" current new_val
+    _warp_state_init || return 1
+    current=$(jq -r --arg k "$key" '.[$k] // false' "$WARP_STATE_FILE")
+    [ "$current" = "true" ] && new_val=false || new_val=true
+    _atomic_modify_json "$WARP_STATE_FILE" '.[$k] = $v' --arg k "$key" --argjson v "$new_val" || return 1
+    if _warp_enabled; then
+        if ! _warp_apply_config || ! _manage_service "restart"; then
+            _atomic_modify_json "$WARP_STATE_FILE" '.[$k] = ($c == "true")' --arg k "$key" --arg c "$current" 2>/dev/null || true
+            _warp_apply_config --offline >/dev/null 2>&1 && _manage_service "restart" >/dev/null 2>&1 || true
+            return 1
+        fi
+    fi
+    if [ "$new_val" = "true" ]; then
+        _success "已开启 [${label}] WARP 规则。"
+    else
+        _success "已关闭 [${label}] WARP 规则。"
+    fi
+}
+
+# 换 IP：丢弃旧账号重新注册，自定义域名与规则开关保留；未启用时只换账号不启用。
 _warp_rotate() {
     local confirm
-    read -r -p "  换 IP 会丢弃当前 WARP 账号并重新注册（注册失败会恢复旧账号），自定义域名保留，确定吗？[y/N] " confirm
+    read -r -p "  换 IP 会丢弃当前 WARP 账号并重新注册（注册失败会恢复旧账号），自定义域名与规则开关保留，确定吗？[y/N] " confirm
     [[ "$confirm" =~ ^[Yy]$ ]] || { _info "已取消。"; return 0; }
     _with_state_lock _warp_rotate_locked "$@"
 }
 
 _warp_rotate_locked() {
-    local domains was_enabled=0 backup_dir
-    domains=$(jq -c '.custom_domains // []' "$WARP_STATE_FILE" 2>/dev/null || echo '[]')
+    local saved_prefs was_enabled=0 backup_dir
+    saved_prefs=$(jq -c '{
+        custom_domains: (.custom_domains // []),
+        rule_google: (if has("rule_google") then .rule_google else true end),
+        rule_meta: (.rule_meta // false),
+        rule_youtube: (.rule_youtube // false)
+    }' "$WARP_STATE_FILE" 2>/dev/null || echo '{"custom_domains":[],"rule_google":true,"rule_meta":false,"rule_youtube":false}')
     _warp_enabled && was_enabled=1
     backup_dir=$(mktemp -d /tmp/.warp-rotate.XXXXXX) || return 1
     # 只挪走凭据文件，不动 config.json 与 .srs；注册失败时原地恢复，运行中的 WARP 零中断。
@@ -6831,7 +6985,7 @@ _warp_rotate_locked() {
         _error "WARP 重新注册失败，已恢复旧账号。"
         return 1
     fi
-    _atomic_modify_json "$WARP_STATE_FILE" '.custom_domains = $d' --argjson d "$domains" || {
+    _atomic_modify_json "$WARP_STATE_FILE" '. + $p' --argjson p "$saved_prefs" || {
         mv -f -- "$backup_dir/warp.json" "$WARP_STATE_FILE" 2>/dev/null || true
         mv -f -- "$backup_dir/wgcf-account.toml" "$WARP_ACCOUNT_FILE" 2>/dev/null || true
         mv -f -- "$backup_dir/wgcf-profile.conf" "$WARP_PROFILE_FILE" 2>/dev/null || true
@@ -6871,8 +7025,8 @@ _warp_rotate_locked() {
         return 1
     fi
     rm -rf -- "$backup_dir"
-    _success "WARP IP 已更换：新账号已注册并启用，自定义域名已保留。"
-    _info "验证：用客户端访问 google.com 应不再跳到 google.com.hk；https://1.1.1.1/cdn-cgi/trace 应显示 warp=on。"
+    _success "WARP IP 已更换：新账号已注册并启用，自定义域名与规则开关已保留。"
+    _info "验证：用客户端访问 google.com 应不再跳到 google.com.hk；把 1.1.1.1 加进自定义域名后，https://1.1.1.1/cdn-cgi/trace 才显示 warp=on。"
 }
 
 _warp_normalize_domain() {
@@ -6889,15 +7043,16 @@ _warp_add_domain() {
 }
 
 _warp_add_domain_locked() {
-    local input="$1" domain
+    local input="$1" domain old_domains
     domain=$(_warp_normalize_domain "$input") || { _error "域名格式无效: $input"; return 1; }
     _warp_state_init || return 1
+    old_domains=$(jq -c '.custom_domains // []' "$WARP_STATE_FILE") || return 1
     _atomic_modify_json "$WARP_STATE_FILE" '.custom_domains = ((.custom_domains // []) + [$d] | unique)' --arg d "$domain" || return 1
     if _warp_enabled; then
-        if [ -s "$WARP_RULE_SET_FILE" ]; then
-            _warp_apply_config --offline && _manage_service "restart" || return 1
-        else
-            _warp_apply_config && _manage_service "restart" || return 1
+        if ! _warp_apply_restart; then
+            _atomic_modify_json "$WARP_STATE_FILE" '.custom_domains = $d' --argjson d "$old_domains" 2>/dev/null || true
+            _warp_apply_config --offline >/dev/null 2>&1 && _manage_service "restart" >/dev/null 2>&1 || true
+            return 1
         fi
     fi
     _success "已加: $domain (本体与 *.${domain} 都走 WARP)"
@@ -6959,14 +7114,15 @@ _warp_remove_domain_locked() {
     _warp_state_init || return 1
     local -a to_remove=("$@")
     [ "${#to_remove[@]}" -gt 0 ] || return 0
-    local remove_json
+    local remove_json old_domains
     remove_json=$(printf '%s\n' "${to_remove[@]}" | jq -R . | jq -s .) || return 1
+    old_domains=$(jq -c '.custom_domains // []' "$WARP_STATE_FILE") || return 1
     _atomic_modify_json "$WARP_STATE_FILE" '.custom_domains = ((.custom_domains // []) - $rm)' --argjson rm "$remove_json" || return 1
     if _warp_enabled; then
-        if [ -s "$WARP_RULE_SET_FILE" ]; then
-            _warp_apply_config --offline && _manage_service "restart" || return 1
-        else
-            _warp_apply_config && _manage_service "restart" || return 1
+        if ! _warp_apply_restart; then
+            _atomic_modify_json "$WARP_STATE_FILE" '.custom_domains = $d' --argjson d "$old_domains" 2>/dev/null || true
+            _warp_apply_config --offline >/dev/null 2>&1 && _manage_service "restart" >/dev/null 2>&1 || true
+            return 1
         fi
     fi
     _success "已删除 ${#to_remove[@]} 个域名: ${to_remove[*]}"
@@ -6986,28 +7142,43 @@ _warp_menu() {
         _warp_enabled && status="${GREEN}已启用${NC}"
         if [ -z "$warp_core_ok" ]; then _warp_core_supports_wireguard && warp_core_ok=1 || warp_core_ok=0; fi
         if [ "$warp_core_ok" = "1" ]; then core="${GREEN}支持${NC}"; else core="${RED}不支持 (缺 with_wireguard)${NC}"; fi
+
+        local st_google="${RED}关${NC}" st_meta="${RED}关${NC}" st_yt="${RED}关${NC}"
+        jq -e '.rule_google == true' "$WARP_STATE_FILE" >/dev/null 2>&1 && st_google="${GREEN}开${NC}"
+        jq -e '.rule_meta == true' "$WARP_STATE_FILE" >/dev/null 2>&1 && st_meta="${GREEN}开${NC}"
+        jq -e '.rule_youtube == true' "$WARP_STATE_FILE" >/dev/null 2>&1 && st_yt="${GREEN}开${NC}"
+
         echo -e "  状态: ${status}  |  核心: ${core}"
-        echo -e "  默认: Google (Gemini 规则集 + google.com) 走 WARP"
-        echo -e "  自定义域名:"
+        echo -e "  预设规则:"
+        echo -e "    - Google / Gemini (v6 优先): ${st_google}"
+        echo -e "    - Meta / Muse AI  (v6 优先): ${st_meta}"
+        echo -e "    - YouTube 去广告  (v4 优先): ${st_yt}"
+        echo -e "  自定义域名 (v6 优先):"
         if [ -s "$WARP_STATE_FILE" ]; then
             jq -r '.custom_domains[]?' "$WARP_STATE_FILE" | sed 's/^/    - /'
         fi
         echo ""
         echo -e "    ${GREEN}[1]${NC} 启用 WARP (首次自动注册账号)"
         echo -e "    ${GREEN}[2]${NC} 停用 WARP"
-        echo -e "    ${GREEN}[3]${NC} 添加自定义域名"
-        echo -e "    ${GREEN}[4]${NC} 删除自定义域名"
-        echo -e "    ${GREEN}[5]${NC} 更换 WARP IP (丢弃旧账号重新注册)"
+        echo -e "    ${GREEN}[3]${NC} 开关 Google / Gemini 规则"
+        echo -e "    ${GREEN}[4]${NC} 开关 Meta / Muse AI 规则"
+        echo -e "    ${GREEN}[5]${NC} 开关 YouTube 规则 (WARP v4)"
+        echo -e "    ${GREEN}[6]${NC} 添加自定义域名"
+        echo -e "    ${GREEN}[7]${NC} 删除自定义域名"
+        echo -e "    ${GREEN}[8]${NC} 更换 WARP IP (丢弃旧账号重新注册)"
         echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
         echo ""
         local choice
-        read -r -p "  请选择 [0-5]: " choice
+        read -r -p "  请选择 [0-8]: " choice
         case "$choice" in
             1) _warp_enable ;;
             2) _warp_disable ;;
-            3) _warp_add_domain ;;
-            4) _warp_remove_domain ;;
-            5) _warp_rotate ;;
+            3) _warp_toggle_rule "rule_google" "Google / Gemini" ;;
+            4) _warp_toggle_rule "rule_meta" "Meta / Muse AI" ;;
+            5) _warp_toggle_rule "rule_youtube" "YouTube" ;;
+            6) _warp_add_domain ;;
+            7) _warp_remove_domain ;;
+            8) _warp_rotate ;;
             0) return 0 ;;
             *) _error "无效输入，请重试。" ;;
         esac
